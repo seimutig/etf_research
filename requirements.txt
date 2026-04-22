@@ -1,0 +1,22 @@
+# Core
+numpy>=1.24.0
+pandas>=2.0.0
+scipy>=1.10.0
+
+# Data
+akshare>=1.10.0
+pyarrow>=12.0.0
+
+# Deep Learning
+torch>=2.0.0
+# torch-geometric  # optional, for PyG-based GAT
+
+# ML
+scikit-learn>=1.2.0
+hmmlearn>=0.3.0
+
+# Visualization
+matplotlib>=3.7.0
+
+# Utils
+tqdm>=4.65.0
