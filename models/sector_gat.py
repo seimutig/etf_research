@@ -19,6 +19,21 @@ from config.settings import SectorGATConfig
 logger = logging.getLogger(__name__)
 
 
+class TemporalAttentionPool(nn.Module):
+    """时序注意力池化"""
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.attn = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.Tanh(),
+            nn.Linear(d_model // 2, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = torch.softmax(self.attn(x), dim=1)
+        return (w * x).sum(dim=1)
+
+
 class GATLayer(nn.Module):
     """
     Graph Attention Layer (多头)
@@ -110,7 +125,7 @@ class TemporalGAT(nn.Module):
             )
             self.gat_norms.append(nn.LayerNorm(out_d))
 
-        # 时序聚合: GRU
+        # 时序聚合: GRU + attention pooling
         self.gru = nn.GRU(
             input_size=d,
             hidden_size=cfg.gru_hidden,
@@ -118,6 +133,7 @@ class TemporalGAT(nn.Module):
             batch_first=True,
             dropout=cfg.dropout,
         )
+        self.temporal_pool = TemporalAttentionPool(cfg.gru_hidden)
 
         # Regime conditioning
         self.regime_dim = regime_dim
@@ -186,7 +202,7 @@ class TemporalGAT(nn.Module):
         # reshape: [B*N, T, hidden]
         node_embeds_flat = node_embeds.permute(0, 2, 1, 3).reshape(B * N, T, -1)
         gru_out, _ = self.gru(node_embeds_flat)  # [B*N, T, gru_hidden]
-        gru_last = gru_out[:, -1, :]  # [B*N, gru_hidden]
+        gru_last = self.temporal_pool(gru_out)  # attention pooling [B*N, gru_hidden]
         gru_last = gru_last.view(B, N, -1)  # [B, N, gru_hidden]
 
         # Regime conditioning

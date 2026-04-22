@@ -56,10 +56,12 @@ etf_research/
 | **TemporalGAT** | 行业轮动 | 节点特征+行业图 | `[N_sector]` 行业排序分数 | 25支行业ETF |
 | **HMM+VAE** | 市场状态识别 | 宏观+跨资产序列 | 3个离散状态 + 连续Z向量 | 全局 |
 
-### 信号融合逻辑
-- 行业ETF（25支）: `final_score = 0.5 * TFT_score + 0.5 * GAT_score`
-- 非行业ETF（17支）: `final_score = TFT_score`
-- 选Top-10持有，等权配置，含交易成本（单边20bp）
+### 信号融合逻辑 (v5)
+- 三模型自适应集成: Linear + TFT + GAT，滚动26周IC动态加权
+- **毒性模型自动剔除**: 滚动IC < 0的模型权重自动归零
+- 行业ETF: `final_score = w_l * Linear + w_t * TFT + w_g * GAT`
+- 非行业ETF: `final_score = w_l * Linear + w_t * TFT`
+- 选Top-10持有，**信号强度softmax加权**（而非等权），含交易成本（单边30bp）
 
 ---
 
@@ -69,36 +71,42 @@ etf_research/
 
 **设计动机**: 原始TFT的输入`[T, 121]`对所有42支ETF完全相同（仅含宏观/跨资产统计量），无法产生截面区分度。重构为Panel Model后，每支ETF有独立的个股量价特征。
 
-**架构**:
+**架构 (v5 简化版)**:
 ```
-输入: [B, T, N, F]  (B=batch, T=lookback=12周, N=42 ETFs, F=42维特征)
+输入: [B, T, N, F]  (B=batch, T=lookback=8周, N=42 ETFs, F=54维特征)
   ↓
-input_proj: Linear(F, d_model) + GELU + Dropout
+input_proj: Linear(F, d_model=16) + GELU + Dropout(0.5)
   ↓
 对每支ETF独立做时序编码 (Shared GRU, 权重共享)
-  reshape: [B*N, T, d] → GRU → [B*N, d] → reshape: [B, N, d]
+  reshape: [B*N, T, d] → GRU → TemporalAttentionPool → [B, N, d]
   ↓
-Cross-Asset Attention: MultiheadAttention(N维度)
-  捕捉ETF间的关联关系，输出 [B, N, d]
+Cross-Asset Attention: MultiheadAttention(N维度, n_heads=2)
+  简化全局注意力（去除分层架构），输出 [B, N, d]
   ↓
 point_head: Linear → GELU → Dropout → Linear(d, 1) → squeeze
   输出: [B, N] 每支ETF的预测分数
 ```
 
-**特征组成（42维/ETF）**:
-- 个股量价因子: 22维（动量、波动率、换手率、成交量等）
-- 宏观PCA: 10维（65维宏观因子的前10个主成分）
-- 跨资产: 10维（商品动量、VIX信号、利率信号等）
+**设计特点 (v5)**:
+- 参数量: 6,354 (从v3的101,762大幅缩减，匹配小样本~250周)
+- 目标变量: **4周前瞻均值收益** (而非单周, 信噪比更高)
+- Walk-forward: 每13周(1季度)retrain，expanding window
+- 损失函数: 纯ListMLE排序损失 (去除MSE，截面排序任务不需回归)
 
-**损失函数**: `PanelTimingLoss = MSE + rank_weight * ListMLE`
-- MSE: 回归精度
-- ListMLE: 排序能力（学习ETF间的相对排序）
+**特征组成 (54维/ETF)**:
+- 个股量价因子: 30维 (22原始 + 5截面排名 + 4排名动量/反转 + 技术因子)
+- 宏观PCA: 10维 (65维宏观因子的前10个主成分)
+- 跨资产: 10维 (商品动量、VIX信号、利率信号等)
+- **截面排名特征** (rank_accel, rank_reversal, rank_stability)
+  → 天然[0,1]范围，不受z-score影响
 
 ### 3.2 TemporalGAT（`models/sector_gat.py`）
 
-**架构**: 图注意力网络，节点=25支行业ETF，边=产业链关联+动态相关性
-- 输入: 节点特征 `[T, N=25, F=22]` + 边索引 `[2, E]`
-- Shared GRU时序编码 → GAT层（多头注意力）→ 输出 `[N]` 排序分数
+**架构 (v5 简化版)**: 图注意力网络，节点=25支行业ETF，边=产业链关联+动态相关性
+- 输入: 节点特征 `[T, N=25, F=40]` (量价30维 + 宏观PCA 10维) + 边索引 `[2, E]`
+- 1层GAT (n_heads=2, hidden=32) → GRU(2层, hidden=32) → TemporalAttentionPool → 输出 `[N]` 排序分数
+- 参数量: 16,770 (从67,266缩减)
+- Walk-forward: 同TFT，每季度retrain
 
 ### 3.3 HMM + VAE Regime（`models/regime.py`）
 
@@ -114,29 +122,30 @@ point_head: Linear → GELU → Dropout → Linear(d, 1) → squeeze
 - **ETF行情**: AKShare `fund_etf_hist_sina`接口，sh/sz前缀区分交易所
 - **宏观指标**: 10年期国债收益率、Shibor、CPI、PPI、PMI、M2同比、期限利差
 - **跨资产**: 
-  - 商品: 铜(CU0) + 螺纹钢(RB0) 等权合成（替代南华工业品指数，因原始接口不可用）
-  - VIX: 50ETF期权QVIX替代（A股无VIX）
+  - 商品: 铜(CU0) + 螺纹钢(RB0) 等权合成
+  - VIX: 50ETF期权QVIX替代
 
 ### 4.2 特征工程（`features/`）
 
 **宏观因子变换原则**: 不使用原始level值，全部使用变换后的信号
-- 变化率: `pct_change(period)` 或 `diff(period)`（对接近零的序列如CPI）
+- 变化率: `pct_change(period)` 或 `diff(period)` (对接近零的序列如CPI)
 - 滚动分位数: `rolling_percentile_rank(252)`
 - 趋势方向: `sign(diff(20))`
 - 加速度: 二阶差分
 - Z-score: `(x - rolling_mean) / rolling_std`
 
 **Panel构建**（`builder._build_factor_timing_data()`）:
-1. 个股量价 `[T, N, 22]` — 每支ETF独立计算
+1. 个股量价 `[T, N, 30+]` — 每支ETF独立计算 (含截面排名特征)
 2. 宏观PCA `[T, 10]` → broadcast到 `[T, N, 10]` — 所有ETF共享
 3. 跨资产 `[T, 10]` → broadcast到 `[T, N, 10]` — 所有ETF共享
-4. 拼接 → `[T, N, 42]`
-5. 截面Z-score标准化
+4. 拼接 → `[T, N, 54]`
+5. 标准化: 个股特征截面z-score，共享特征时序rolling z-score (避免共享特征被截面z-score清零)
 
-### 4.3 数据分割
-- 训练集: 前62.5%（~261周）
-- 验证集: 中间12.5%（~52周）
-- 测试集: 后25%（~105周，约2年）
+### 4.3 数据分割 (v5)
+- 训练期: 2018-01-01 ~ 2022-12-31
+- 验证期: 2023-01-01 ~ 2023-12-31
+- 测试期: 2024-01-01 ~ 2026-01-01 (~103周)
+- **Walk-forward**: 每13周(1季度)retrain，expanding window，验证集始终是"最近一个季度"
 
 ---
 
@@ -200,57 +209,107 @@ test_ds = SectorRotationDataset(node_feat[test_start:], ...)
 
 **修复**: `out = model(xi, [ei]); scores = out["scores"]`
 
+### 5.6 截面z-score清零共享特征（严重 — 已修复）
+
+**现象**: 宏观PCA和跨资产特征broadcast后，每支ETF值相同，截面z-score后全部变成0
+
+**修复**: 共享特征用时序rolling z-score（而非截面z-score），在builder.py中分开处理
+
+### 5.7 线性模型数据泄漏（严重 — 已修复）
+
+**现象**: 线性模型IC=0.9625，异常高
+
+**根因**: panel[t]包含close[t]计算的特征(如动量)，ret[t]也依赖close[t]。用panel[t]预测ret[t]=信息泄漏
+
+**修复**: v4用panel[t-1]→ret[t]; v5进一步改为panel[t]→avg(ret[t+1:t+5])，既无泄漏又提升信噪比
+
+### 5.8 参数/样本比失衡（根本性 — 已修复）
+
+**现象**: TFT Val IC在固定验证期全为负，模型过拟合
+
+**根因**: ~250周数据训练101,762参数DL模型，参数/样本比400:1
+
+**修复**: 
+- TFT: d_model 64→16, n_heads 4→2, d_ff 128→32, dropout 0.3→0.5 → 6,354参数 (25:1)
+- GAT: hidden 64→32, layers 2→1 → 16,770参数
+- Walk-forward替代固定分割，验证集始终是"最近一季度"
+- 结果: TFT val IC从全负变为8/9季度为正
+
 ---
 
-## 6. 当前模型表现（修复数据质量后待重新评估）
+## 6. 模型表现追踪
 
-最近一次完整运行结果（宏观PCA修复前）:
+### v3: IC关键修复与提升 (截面z-score修复 + 模型容量增加)
 
 | 指标 | 值 |
 |------|-----|
-| TFT Test IC | 0.024 |
-| TFT ICIR | 0.073 |
-| GAT Test IC | -0.009 |
-| 策略年化收益 | +10.87% |
-| Sharpe | 0.734 |
-| 最大回撤 | -11.04% |
-| 沪深300年化 | +14.22% |
-| 超额 | -3.35% |
+| TFT Test IC | 0.0387 |
+| TFT ICIR | 0.1188 |
+| GAT Test IC | 0.0127 |
+| 策略年化收益 | +17.82% |
+| Sharpe | **1.015** |
+| 超额年化 | +4.08% |
+| IR | 0.480 |
 
-**注**: 宏观因子PCA修复后（explained_var从nan→0.79），模型应能获得更好的信号质量，需重新运行评估。
+### v4: Walk-forward + 线性基线 + 自适应集成
+
+| 指标 | 值 | vs v3 |
+|------|-----|-------|
+| Linear IC | 0.0009 | 新增 |
+| TFT IC | 0.0259 | ↓ |
+| GAT IC | -0.0280 | ↓↓ |
+| 策略Sharpe | 0.996 | ≈ |
+| 超额年化 | -0.57% | ↓↓ |
+| IR | -0.056 | ↓↓ |
+| 最大回撤 | -8.97% | ↑ |
+
+**诊断**: GAT IC为负(毒性模型)，线性模型基本无效(IC≈0)，三模型集成反而稀释了TFT的alpha。
+
+### v5: 多周期目标平滑 + 毒性剔除 + 信号加权 (待运行)
+
+关键改动:
+- 目标变量: 单周收益 → **4周前瞻均值**，提升信噪比
+- 毒性模型自动剔除: 滚动IC<0的模型权重自动归零
+- 信号强度softmax加权: 高信心标的获得更高权重
+- 新增排名动量/反转特征: rank_accel, rank_reversal, rank_stability
+- 目标: TFT IC > 0.04, 超额 > 3%, IR > 0.3
 
 ---
 
-## 7. Pipeline运行流程（`run_pipeline.py`）
+## 7. Pipeline运行流程（`run_pipeline.py` v5）
 
 ```
 Step 1: 加载/构建特征
-  ├── 量价因子 (22维/ETF)
+  ├── 量价因子 (34维/ETF, 含截面排名+排名动量特征)
   ├── 宏观因子 (65维 → PCA 10维)
   ├── 跨资产因子 (10维)
-  └── 拼接Panel [T, 42, 42]
+  └── 拼接Panel [T, 42, 54]
 
 Step 2: 训练Regime模型
   ├── HMM (n_init=10, 退化检测)
   └── VAE (50 epochs, 8维Z向量)
 
-Step 3: 训练PanelTFT
-  ├── 数据: Panel [T, 42, 42], 目标 [T, 42]
-  ├── 模型: Shared GRU + Cross-Asset Attention
-  ├── 损失: MSE + ListMLE
-  ├── Early stopping (patience=20, 基于Val IC)
-  └── 输出: 42支ETF的测试集预测分数
+Step 3: 训练线性截面基线 (Walk-forward RidgeCV)
+  ├── 目标: 4周前瞻均值收益的截面排名
+  ├── 每季度retrain, expanding window
+  └── 输出: 42支ETF预测分数
 
-Step 4: 训练GAT
-  ├── 数据: 节点特征 [T, 25, 22], 行业图
-  ├── 模型: TemporalGAT
-  ├── Early stopping (patience=20, 基于Val IC)
-  └── 输出: 25支行业ETF的测试集预测分数
+Step 4: Walk-forward PanelTFT (季度retrain)
+  ├── 数据: Panel [T, 42, 54], 目标=4周前瞻均值收益
+  ├── 模型: Shared GRU + 简化全局Attention (6,354参数)
+  ├── 损失: 纯ListMLE排序损失
+  ├── 每13周retrain, expanding window, ReduceLROnPlateau
+  └── 输出: 42支ETF预测分数
 
-Step 5: 回测验证
-  ├── TFT+GAT信号融合
-  ├── Top-10等权持有
-  ├── 含交易成本 (单边20bp)
+Step 5: Walk-forward GAT (季度retrain)
+  ├── 数据: 节点特征 [T, 25, 40], 行业图
+  ├── 模型: 1层GAT + GRU (16,770参数)
+  └── 输出: 25支行业ETF预测分数
+
+Step 6: 回测验证
+  ├── 三模型自适应集成 (滚动IC加权, 毒性自动剔除)
+  ├── Top-10 信号强度softmax加权
+  ├── 含交易成本 (单边30bp)
   ├── Benchmark: 沪深300 ETF (510300)
   └── 输出: 年化收益、Sharpe、最大回撤、超额IR
 ```
@@ -262,7 +321,8 @@ Step 5: 回测验证
 - **拒绝打补丁**: 坚持从模型设计、系统架构层面进行根本性重构
 - **最高标准**: 不以"跑通"为目标，以工程质量和研究严谨性为标准
 - **数据质量优先**: 特征数据质量 > 模型架构，垃圾输入无法产出有效信号
-- **严格防泄露**: 训练/验证/测试集严格分割，PCA只在训练集fit
+- **严格防泄漯**: Walk-forward + 数据偏移保护 (panel[t]预测ret[t+1:t+5])
+- **小样本意识**: ~250周数据训练10万参数DL=过拟合，必须大幅缩减模型复杂度
 
 ---
 

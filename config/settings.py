@@ -70,6 +70,16 @@ ETF_UNIVERSE: List[Dict] = [
 # 行业ETF子集（用于GAT行业轮动）
 SECTOR_ETFS = [e for e in ETF_UNIVERSE if e["category"] == "sector"]
 
+# ETF分组索引（用于PanelTFT分层注意力）
+# 根据 category 将ETF分为4组: broad, sector, style, cross_asset
+# 运行时动态构建, 索引与实际加载的ETF对应
+ETF_CATEGORY_GROUPS = {
+    "broad": [e["code"] for e in ETF_UNIVERSE if e["category"] == "broad"],
+    "sector": [e["code"] for e in ETF_UNIVERSE if e["category"] == "sector"],
+    "style": [e["code"] for e in ETF_UNIVERSE if e["category"] == "style"],
+    "cross_asset": [e["code"] for e in ETF_UNIVERSE if e["category"] == "cross_asset"],
+}
+
 # 产业链邻接关系 (上游 -> 下游)  用于GAT静态图
 SUPPLY_CHAIN_EDGES = [
     ("metals", "steel"), ("metals", "chemical"), ("metals", "auto"),
@@ -108,13 +118,13 @@ class FeatureConfig:
 # ──────────────────────────── 模型超参 ────────────────────────────
 @dataclass
 class FactorTimingConfig:
-    lookback_weeks: int = 12
+    lookback_weeks: int = 8
     n_factors: int = 42            # ETF数量, 运行时动态设置
-    d_model: int = 32              # 隐层维度
+    d_model: int = 16              # 隐层维度 (64→16 匹配小样本)
     n_heads: int = 2               # cross-asset attention heads
     n_encoder_layers: int = 1      # (reserved, GRU不用)
-    d_ff: int = 64                 # FFN维度
-    dropout: float = 0.3           # 强正则化
+    d_ff: int = 32                 # FFN维度 (128→32)
+    dropout: float = 0.5           # 更强正则化 (0.3→0.5)
     lr: float = 5e-4
     weight_decay: float = 1e-3
     epochs: int = 200
@@ -127,12 +137,12 @@ class FactorTimingConfig:
 class SectorGATConfig:
     n_sectors: int = 20
     node_feat_dim: int = 32
-    hidden_dim: int = 32             # 64→32: 减小模型
+    hidden_dim: int = 32             # 64→32: 匹配小样本
     n_heads: int = 2                 # 4→2
-    n_gat_layers: int = 1            # 2→1
+    n_gat_layers: int = 1            # 2→1: 数据量不够多层
     gru_hidden: int = 32             # 64→32
-    lookback_weeks: int = 12         # 26→12: 增加有效样本
-    dropout: float = 0.3             # 0.1→0.3: 强正则化
+    lookback_weeks: int = 8          # 12→8: 减少时序维度
+    dropout: float = 0.4             # 0.3→0.4: 加强正则化
     dynamic_edge_threshold: float = 0.3
     dynamic_edge_window: int = 60
     lr: float = 5e-4                 # 1e-3→5e-4

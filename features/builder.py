@@ -17,6 +17,7 @@ from config.settings import (
     SECTOR_ETFS,
     SUPPLY_CHAIN_EDGES,
     FeatureConfig,
+    BacktestConfig,
     PROCESSED_DIR,
 )
 from data.processor import DataProcessor
@@ -149,10 +150,12 @@ class FeatureBuilder:
         macro_arr_clean = np.nan_to_num(macro_arr, nan=0.0, posinf=0.0, neginf=0.0)
         # clip到合理范围: 避免极端值主导PCA
         macro_arr_clean = np.clip(macro_arr_clean, -10, 10)
-        # 注意: PCA只用前面的数据fit (避免未来信息, 在pipeline中会用train_end切分)
-        # 这里先做全量PCA, pipeline中会做proper的train-only fit
+        # PCA只在训练期数据上fit，避免测试集信息泄露
         pca = PCA(n_components=n_macro_pca, random_state=42)
-        macro_pca = pca.fit_transform(macro_arr_clean)  # [T_macro, n_macro_pca]
+        bt_cfg = BacktestConfig()
+        train_mask = macro_df.index <= pd.Timestamp(bt_cfg.train_end)
+        pca.fit(macro_arr_clean[train_mask])
+        macro_pca = pca.transform(macro_arr_clean)  # [T_macro, n_macro_pca]
         logger.info(f"宏观因子PCA: {macro_arr.shape[1]}维 -> {n_macro_pca}维, "
                     f"explained_var={pca.explained_variance_ratio_.sum():.3f}")
 
@@ -201,10 +204,22 @@ class FeatureBuilder:
         cross_broadcast = np.tile(cross_aligned[:, np.newaxis, :], (1, N, 1))  # [T, N, n_cross]
 
         panel = np.concatenate([pv_panel, macro_broadcast, cross_broadcast], axis=-1)  # [T, N, F]
-        panel = np.nan_to_num(panel, nan=0.0).astype(np.float32)
+        # 彻底清理inf/nan并clip，避免float32 cast溢出
+        panel = np.nan_to_num(panel, nan=0.0, posinf=0.0, neginf=0.0)
+        panel = np.clip(panel, -1e6, 1e6)
+        panel = panel.astype(np.float32)
 
-        # 截面标准化
-        panel = self._cross_sectional_zscore_3d(panel)
+        # 分段标准化: PV用截面z-score, 共享特征用时序z-score
+        # (共享特征broadcast后N维完全相同, 截面z-score会将其清零)
+        pv_part = panel[:, :, :n_pv]
+        pv_part = self._cross_sectional_zscore_3d(pv_part)
+
+        shared_part = panel[:, :, n_pv:]  # [T, N, n_shared] (N维相同)
+        shared_1d = shared_part[:, 0, :]  # 取一个ETF即可 [T, n_shared]
+        shared_normed = self._rolling_zscore_matrix(shared_1d, window=52)  # [T, n_shared]
+        shared_normed = np.tile(shared_normed[:, np.newaxis, :], (1, N, 1))
+
+        panel = np.concatenate([pv_part, shared_normed], axis=-1)
 
         n_feat = panel.shape[-1]
         logger.info(f"因子择时Panel: [{T}, {N}, {n_feat}] "
@@ -216,6 +231,7 @@ class FeatureBuilder:
             "factor_feature_names": pv_names + [f"macro_pc{i}" for i in range(n_macro_pca)] + cross_names,
             "factor_names": etf_subs,
             "factor_codes": etf_codes,
+            "macro_pca_weekly": macro_pca_aligned,  # [T, n_macro_pca] 供GAT使用
             "dates": common_dates,
         }
 

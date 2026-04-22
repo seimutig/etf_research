@@ -40,14 +40,20 @@ class PriceVolumeFeatures:
         features = {}
 
         # ── 动量因子 ──
-        for w in self.cfg.momentum_windows:
+        # 去除共线性冗余: 只保留短/中/长三个窗口 (5,20,60), 去掉与5d高度相关的10d
+        keep_mom_windows = [5, 20, 60]
+        for w in keep_mom_windows:
             features[f"mom_{w}d"] = close.pct_change(w)
 
         # 动量加速度: 短期动量 - 长期动量
-        if len(self.cfg.momentum_windows) >= 2:
-            short_w = self.cfg.momentum_windows[0]
-            long_w = self.cfg.momentum_windows[-1]
-            features["mom_accel"] = close.pct_change(short_w) - close.pct_change(long_w)
+        features["mom_accel"] = close.pct_change(5) - close.pct_change(60)
+
+        # ── 因子动量 (多尺度时序特征) ──
+        # 动量的变化率: 捕捉“动量是在加速还是减速”
+        mom_5d = close.pct_change(5)
+        mom_20d = close.pct_change(20)
+        features["mom_5d_chg5"] = mom_5d - mom_5d.shift(5)
+        features["mom_20d_chg10"] = mom_20d - mom_20d.shift(10)
 
         # ── 波动因子 ──
         w = self.cfg.volatility_window
@@ -68,6 +74,9 @@ class PriceVolumeFeatures:
         # 波动率变化率
         rv = daily_ret.rolling(w).std()
         features["vol_change"] = rv.pct_change(w)
+
+        # 波动率动量: 波动率的趋势方向
+        features["rv_chg20"] = rv - rv.shift(20)
 
         # ── 流动性因子 ──
         w = self.cfg.liquidity_window
@@ -114,13 +123,40 @@ class PriceVolumeFeatures:
         features["bollinger_pos"] = (close - lower) / bb_range
 
         # RSI
-        features["rsi"] = self._compute_rsi(close, self.cfg.rsi_window)
+        rsi = self._compute_rsi(close, self.cfg.rsi_window)
+        features["rsi"] = rsi
+
+        # RSI斜率: 捕捉RSI的变化趋势
+        features["rsi_slope"] = rsi - rsi.shift(5)
 
         # MACD-like: 12日EMA - 26日EMA 的偏离度
         ema12 = close.ewm(span=12).mean()
         ema26 = close.ewm(span=26).mean()
         macd_line = ema12 - ema26
         features["macd_norm"] = macd_line / close  # 归一化
+
+        # ── 截面排名特征 (百分位排名, 天然在[0,1]范围, 不受z-score影响) ──
+        # 截面动量排名: A股最强的alpha信号之一
+        for rw in [5, 20, 60]:
+            mom_r = close.pct_change(rw)
+            features[f"mom_{rw}d_rank"] = mom_r.rank(axis=1, pct=True)
+
+        # 截面波动率排名
+        features["vol_rank"] = daily_ret.rolling(20).std().rank(axis=1, pct=True)
+
+        # 截面成交额排名
+        features["amount_rank"] = amount.rolling(20).mean().rank(axis=1, pct=True)
+
+        # ── 排名动量/反转特征 (rank的变化率比rank本身更有预测力) ──
+        # 排名加速度: 谁在"加速上升"
+        mom_5d_rank = features["mom_5d_rank"]
+        mom_20d_rank = features["mom_20d_rank"]
+        features["rank_accel_5d"] = mom_5d_rank - mom_5d_rank.shift(4)
+        features["rank_accel_20d"] = mom_20d_rank - mom_20d_rank.shift(4)
+        # 短期反转信号: 上周排名低的本周反弹
+        features["rank_reversal"] = 1.0 - mom_5d_rank.shift(1)
+        # 排名稳定性: rolling std越低说明趋势越稳
+        features["rank_stability"] = mom_20d_rank.rolling(12).std()
 
         logger.info(f"量价因子计算完成: {len(features)} 个因子")
         return features
